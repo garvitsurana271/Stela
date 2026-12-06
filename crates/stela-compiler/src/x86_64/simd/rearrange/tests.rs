@@ -210,6 +210,87 @@ fn single_table_groups_share_indices_until_the_guest_overwrites_them() {
     }
 }
 
+/// Each REV16, REV32 and REV64 form (8 and 16 bytes, every element size),
+/// then ZIP1, UZP2 and TRN1 of a register with itself, each followed by a
+/// vector move that keeps adjacent REVs apart.
+fn one_register_permutes() -> Vec<u32> {
+    let mut words = alloc::vec![];
+    for (base, container) in [(0x0e20_1800_u32, 2_u32), (0x2e20_0800, 4), (0x0e20_0800, 8)] {
+        for size in (0..3).filter(|size| 1 << size < container) {
+            for q in 0..2 {
+                words.push(base | q << 30 | size << 22 | 2 << 5 | 1); // REVn v1,v2
+            }
+        }
+    }
+    for base in [0x4e00_3800_u32, 0x4e00_5800, 0x4e00_2800] {
+        words.push(base | 3 << 16 | 3 << 5 | 4); // ZIP1/UZP2/TRN1 v4,v3,v3
+    }
+    words
+        .into_iter()
+        .flat_map(|word| [word, 0x4eab_1d69]) // MOV v9.16b,v11.16b
+        .collect()
+}
+
+/// A one-register permute is one PSHUFB of its mask where the host has
+/// SSSE3, VPSHUFB with AVX, and in a system-mode block on an AVX-512 host
+/// the block keeps each REV's mask in the derived bank, so that every REV
+/// after the first of its form is one instruction. All of them run as Arm
+/// defines them (the scalar byte gather's result) at every tier.
+#[test]
+fn one_register_permutes_are_one_byte_shuffle() {
+    let words = one_register_permutes();
+    let host = TargetCpu::detect();
+    let end = PC.0 + 4 * words.len() as u64;
+    let reference = compile(&words, PC, TargetCpu::Baseline, false);
+    for target in [
+        TargetCpu::Ssse3,
+        TargetCpu::X86_64_V3,
+        TargetCpu::X86_64_V4,
+        host,
+    ] {
+        for system in [false, true] {
+            let block = compile(&words, PC, target, system);
+            let rows: Vec<usize> = block.source_map.iter().map(|row| row.1).collect();
+            assert_eq!(rows.len(), words.len());
+            let banked = system && super::three::derived_bank(target);
+            let mut seen = alloc::vec![];
+            for (index, &word) in words.iter().enumerate().step_by(2) {
+                let code = &block.x86_64_code[rows[index]..rows[index + 1]];
+                // REVs set bit 21, ZIP, UZP and TRN clear it.
+                let reverse = word & 1 << 21 != 0;
+                if banked && reverse && seen.contains(&(word & !0x3ff)) {
+                    // VPSHUFB xmm, xmm, xmm16+ (EVEX, six bytes) and at most a move.
+                    assert!(code.len() <= 7, "{target:?} {word:08x}: {code:02x?}");
+                } else if !super::three::vex(target) {
+                    // PSHUFB: 66, a REX for a home, 0F 38 00.
+                    let shuffles = (2..code.len().saturating_sub(2))
+                        .filter(|&at| {
+                            code[at..at + 3] == [0x0f, 0x38, 0x00]
+                                && (code[at - 1] == 0x66
+                                    || (code[at - 1] & 0xf0 == 0x40 && code[at - 2] == 0x66))
+                        })
+                        .count();
+                    assert_eq!(shuffles, 1, "{target:?} {word:08x}: {code:02x?}");
+                }
+                seen.push(word & !0x3ff);
+            }
+            if !host.supports(target) {
+                continue;
+            }
+            let code = if system {
+                pinned::entered(&block.x86_64_code)
+            } else {
+                block.x86_64_code.clone()
+            };
+            let mut actual = input();
+            let mut expected = actual.clone();
+            assert_eq!(native::run(&reference.x86_64_code, &mut expected), end);
+            assert_eq!(native::run(&code, &mut actual), end);
+            assert_eq!(actual, expected, "{target:?} system {system}");
+        }
+    }
+}
+
 #[test]
 fn constants_load_their_exact_bytes_and_ones_runs_take_two_instructions() {
     let mut patterns: Vec<[u8; 16]> = alloc::vec![[0; 16], [0xff; 16]];

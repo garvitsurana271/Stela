@@ -426,7 +426,7 @@ pub(in crate::x86_64) fn group_vector_use(target: TargetCpu) -> crate::x86_64::b
 /// whose recipes name neither XMM5 nor XMM6 keep the state (vector AND, ORR,
 /// EOR, ADD and SUB, which reach V through the operand layer with XMM0 and
 /// XMM1; the schedule updates, which use XMM0 to XMM4; permutes, which use
-/// XMM0 to XMM2 and XMM7; and general register arithmetic,
+/// XMM0 to XMM2, XMM7 and the derived bank; and general register arithmetic,
 /// which names no XMM register); anything else, a row a group emitted with
 /// others, and a landing forget it ([`Self::reset`]).
 pub(in crate::x86_64) struct Rounds {

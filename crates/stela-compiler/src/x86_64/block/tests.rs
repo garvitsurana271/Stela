@@ -1733,7 +1733,8 @@ fn reverse_dword_runs_share_one_mask_with_independent_source_rows() {
     };
     assert_eq!(shuffles(&grouped), 4);
     assert_eq!(shuffles(&baseline), 0);
-    assert_eq!(shuffles(&dit), 8);
+    // Under DIT each is a one-register PSHUFB of its own mask, without the run.
+    assert_eq!(shuffles(&dit), 4);
     assert!(grouped.x86_64_code.len() < baseline.x86_64_code.len());
     assert!(baseline.x86_64_code.len() < dit.x86_64_code.len());
     for code in [&grouped, &baseline, &dit] {
@@ -1745,7 +1746,8 @@ fn reverse_dword_runs_share_one_mask_with_independent_source_rows() {
     }
     let singleton = ordinary(&instructions[1..2], TargetCpu::Ssse3);
     assert_eq!(singleton.source_map, [(instructions[1].pc, 0)]);
-    assert_eq!(shuffles(&singleton), 0);
+    // A lone REV32 is one PSHUFB of a mask of its own.
+    assert_eq!(shuffles(&singleton), 1);
 }
 
 #[cfg(all(target_arch = "x86_64", any(target_os = "macos", target_os = "linux")))]

@@ -4,7 +4,9 @@ use super::sha32::{
     DOUBLE_WORD_BYTES, HIGH_WORD_BYTE, RESULT, Rotate32, Scalar32, WORD_BITS, WORD_BYTES,
     WORDS_PER_VECTOR, pack_state,
 };
-use super::{Host, commit, packed, read_vector, shuffle};
+use super::{
+    Host, commit, finish, packed, read_vector, shuffle, three, vector_destination, vector_source,
+};
 use crate::x86_64::asm::Code;
 use crate::x86_64::simd::encode::gpr;
 use crate::{
@@ -44,6 +46,10 @@ const BIG_SIGMA0: [u8; 3] = [2, 13, 22];
 const BIG_SIGMA1: [u8; 3] = [6, 11, 25];
 const SMALL_SIGMA0: [u8; 3] = [7, 18, 3];
 const SMALL_SIGMA1: [u8; 3] = [17, 19, 10];
+/// Intel's halves of the state [`Rounds`] keeps: A, B, E and F (dwords 3,
+/// 2, 1 and 0), and C, D, G and H.
+const STATE_ABEF: u8 = 5;
+const STATE_CDGH: u8 = 6;
 
 fn preserve_scratch(code: &mut Code, restore: bool) {
     // Full host RBX/RBP/R12/RSI values stay in SysV caller-saved XMM4..7.
@@ -397,6 +403,202 @@ pub(in crate::x86_64) fn group_vector_use(target: TargetCpu) -> crate::x86_64::b
     } else {
         Settle
     }
+}
+
+/// The SHA-256 state a block's hash rounds leave in Intel's layout, in
+/// XMM5 (ABEF) and XMM6 (CDGH), with Intel SHA.
+///
+/// Every SHA256H and SHA256H2 still writes its Arm result to its V
+/// register, so each row, fault and exit finds the exact architectural
+/// state. Besides, SHA256H keeps both halves of the new state in XMM5 and
+/// XMM6:
+/// - a SHA256H2 that reads what that SHA256H read (the same ABCD, EFGH and
+///   WK values) takes its EFGH from there instead of running the rounds
+///   again;
+/// - the next SHA256H whose ABCD and EFGH are those halves runs its rounds
+///   on them in place, without converting from Arm's layout and back on the
+///   chain from one step to the next.
+///
+/// It knows values, not registers: each guest vector holds a numbered
+/// value, a copy (MOV, ORR of one register) holds its source's, and every
+/// other write a new one. The block emits through [`Self::emit`] every
+/// SHA256H and SHA256H2 and tells [`Self::after`] each other row. Only rows
+/// whose recipes name neither XMM5 nor XMM6 keep the state (vector AND, ORR,
+/// EOR, ADD and SUB, which reach V through the operand layer with XMM0 and
+/// XMM1; the schedule updates, which use XMM0 to XMM4; permutes, which use
+/// XMM0 to XMM2 and XMM7; and general register arithmetic,
+/// which names no XMM register); anything else, a row a group emitted with
+/// others, and a landing forget it ([`Self::reset`]).
+pub(in crate::x86_64) struct Rounds {
+    /// The value each guest vector holds: equal numbers, equal values.
+    values: [u64; 32],
+    next: u64,
+    /// The values of ABCD and EFGH whose state XMM5 and XMM6 hold.
+    state: Option<(u64, u64)>,
+    /// The last SHA256H, whose SHA256H2 result the state's EFGH is.
+    pending: Option<Pending>,
+}
+
+/// What a SHA256H read, and the value of the EFGH it computed.
+#[derive(Debug, Clone, Copy)]
+struct Pending {
+    abcd: u64,
+    efgh: u64,
+    schedule: u64,
+    result: u64,
+}
+
+impl Rounds {
+    pub(in crate::x86_64) fn new() -> Self {
+        let mut rounds = Self {
+            values: [0; 32],
+            next: 0,
+            state: None,
+            pending: None,
+        };
+        rounds.reset();
+        rounds
+    }
+
+    fn fresh(&mut self) -> u64 {
+        self.next += 1;
+        self.next
+    }
+
+    /// Know nothing: each vector holds a value of its own, and XMM5 and
+    /// XMM6 none.
+    pub(in crate::x86_64) fn reset(&mut self) {
+        for index in 0..self.values.len() {
+            self.values[index] = self.fresh();
+        }
+        self.state = None;
+        self.pending = None;
+    }
+
+    /// Account for `operation`, emitted alone by the block's other
+    /// emitters; `general` says its recipe touches general registers,
+    /// flags and their frame slots only.
+    pub(in crate::x86_64) fn after(&mut self, operation: &Operation, general: bool) {
+        use IntegerOperation::{Add, And, Eor, Orr, Sub};
+        let written = match *operation {
+            Operation::Simd(Simd::Integer {
+                operation: Orr,
+                destination,
+                left,
+                right,
+                bytes: 16,
+                ..
+            }) if left == right => {
+                self.values[usize::from(destination)] = self.values[usize::from(left)];
+                return;
+            }
+            Operation::Simd(Simd::Integer {
+                operation: And | Orr | Eor | Add | Sub,
+                destination,
+                ..
+            })
+            | Operation::Simd(Simd::Sha256(Operand {
+                kind: Kind::Schedule0 | Kind::Schedule1,
+                destination,
+                ..
+            }))
+            | Operation::Simd(Simd::Rearrange(
+                crate::aarch64::simd::rearrange::Operand::Permute { destination, .. },
+            )) => destination,
+            _ if general => return,
+            _ => return self.reset(),
+        };
+        self.values[usize::from(written)] = self.fresh();
+    }
+
+    /// SHA256H or SHA256H2 with Intel SHA.
+    pub(in crate::x86_64) fn emit(
+        &mut self,
+        code: &mut Code,
+        operand: &Operand,
+        target: TargetCpu,
+    ) {
+        debug_assert!(target.supports(TargetCpu::Sha));
+        let value = |rounds: &Self, register: u8| rounds.values[usize::from(register)];
+        match operand.kind {
+            Kind::Hash => {
+                let abcd = value(self, operand.destination);
+                let efgh = value(self, operand.left);
+                let schedule = value(self, operand.right);
+                if self.state != Some((abcd, efgh)) {
+                    enter(code, operand.destination, operand.left);
+                }
+                state_rounds(code, operand.right, target);
+                commit_state(code, operand.destination, true, target);
+                let (state, result) = (self.fresh(), self.fresh());
+                self.values[usize::from(operand.destination)] = state;
+                self.state = Some((state, result));
+                self.pending = Some(Pending {
+                    abcd,
+                    efgh,
+                    schedule,
+                    result,
+                });
+            }
+            Kind::Hash2 => {
+                let pending = self.pending.filter(|pending| {
+                    value(self, operand.left) == pending.abcd
+                        && value(self, operand.destination) == pending.efgh
+                        && value(self, operand.right) == pending.schedule
+                });
+                let result = match pending {
+                    Some(pending) => {
+                        commit_state(code, operand.destination, false, target);
+                        self.pending = None;
+                        pending.result
+                    }
+                    None => {
+                        // Its own rounds, which name XMM0 to XMM3 alone.
+                        emit(code, operand, target);
+                        self.fresh()
+                    }
+                };
+                self.values[usize::from(operand.destination)] = result;
+            }
+            Kind::Schedule0 | Kind::Schedule1 => unreachable!("a hash instruction"),
+        }
+    }
+}
+
+/// XMM5 and XMM6 = Intel's halves of the state in guest vectors `abcd` and
+/// `efgh`.
+fn enter(code: &mut Code, abcd: u8, efgh: u8) {
+    let source = vector_source(code, abcd, LEFT);
+    shuffle(code, LEFT, source, REVERSE_DWORDS); // [D,C,B,A]
+    let source = vector_source(code, efgh, RIGHT);
+    shuffle(code, STATE_ABEF, source, REVERSE_DWORDS); // [H,G,F,E]
+    packed(code, Host::MoveAligned, STATE_CDGH, STATE_ABEF);
+    packed(code, Host::UnpackHighQword, STATE_ABEF, LEFT); // [F,E,B,A]
+    packed(code, Host::UnpackLowQword, STATE_CDGH, LEFT); // [H,G,D,C]
+}
+
+/// Four rounds on XMM5 and XMM6 in place, with WK from guest vector
+/// `schedule`.
+fn state_rounds(code: &mut Code, schedule: u8, target: TargetCpu) {
+    read_vector(code, schedule, RESULT); // RNDS2's implicit WK input
+    // Two rounds leave the new ABEF in XMM6 and the old, now CDGH, in XMM5.
+    Host::Sha256Rounds2.register(code, STATE_CDGH, STATE_ABEF, target);
+    Shift::RightBytes.emit(code, RESULT, DOUBLE_WORD_BYTES);
+    Host::Sha256Rounds2.register(code, STATE_ABEF, STATE_CDGH, target);
+}
+
+/// Guest vector `vector` = the state's ABCD (`high`) or EFGH in Arm's
+/// layout.
+fn commit_state(code: &mut Code, vector: u8, high: bool, target: TargetCpu) {
+    let unpack = if high {
+        Host::UnpackHighQword // [B,A,D,C]
+    } else {
+        Host::UnpackLowQword // [F,E,H,G]
+    };
+    three::three(code, unpack, LEFT, STATE_ABEF, STATE_CDGH, target);
+    let destination = vector_destination(code, vector, RESULT);
+    shuffle(code, destination.xmm, LEFT, REVERSE_DWORD_PAIRS);
+    finish(code, destination);
 }
 
 pub(super) fn emit(code: &mut Code, operand: &Operand, target: TargetCpu) {

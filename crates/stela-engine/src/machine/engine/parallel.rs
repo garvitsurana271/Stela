@@ -2140,6 +2140,12 @@ impl<H: Host, D: Devices> Machine<H, D> {
 
     /// Apply what other PEs left for this one: changed device lines, an
     /// event, maintenance, and a start of a powered-down PE.
+    ///
+    /// Nearly every call finds nothing: that answer is inline, and the
+    /// reading itself ([`Self::read_mail_found`]) out of line, so its frame
+    /// (about 180 KiB with what it inlines, which the stack probe touched a
+    /// page at a time) is set up only when there is mail.
+    #[inline]
     pub(super) fn read_mail(&mut self) -> Step {
         let Some(hub) = &self.parallel else {
             return Ok(());
@@ -2165,6 +2171,16 @@ impl<H: Host, D: Devices> Machine<H, D> {
             self.chain.acknowledge_interrupt(observed);
             return Ok(());
         }
+        self.read_mail_found(observed)
+    }
+
+    /// [`Self::read_mail`] once it found something to read, with the
+    /// interrupt epoch it observed first.
+    #[inline(never)]
+    fn read_mail_found(&mut self, observed: u64) -> Step {
+        let Some(hub) = &self.parallel else {
+            return Ok(());
+        };
         let hub = Arc::clone(hub);
         let result = (|| {
             if hub.home.load(Ordering::Relaxed) == self.current {

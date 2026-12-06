@@ -147,9 +147,9 @@ const fn evex128(map: Map) -> crate::x86_64::asm::Evex {
     }
 }
 
-/// EVEX.128 `destination = left op right` of a `66 0F` catalog opcode
-/// whose EVEX form has W0 or WIG (PMADDWD, PADDW/D, PSUBW/D): any of
-/// XMM0-31. [`derived_bank`] hosts only.
+/// EVEX.128 `destination = left op right` of a `66 0F` or `66 0F 38`
+/// catalog opcode whose EVEX form has W0 or WIG (PMADDWD, PADDW/D,
+/// PSUBW/D, PSHUFB): any of XMM0-31. [`derived_bank`] hosts only.
 pub(super) fn evex_three(
     code: &mut Code,
     opcode: SimdOpcode,
@@ -159,7 +159,12 @@ pub(super) fn evex_three(
 ) {
     debug_assert!(matches!(
         opcode,
-        Host::MultiplyAddWords | Host::AddWord | Host::AddDword | Host::SubWord | Host::SubDword
+        Host::MultiplyAddWords
+            | Host::AddWord
+            | Host::AddDword
+            | Host::SubWord
+            | Host::SubDword
+            | Host::ByteShuffle
     ));
     let (map, byte) = vex_form(opcode);
     code.asm()

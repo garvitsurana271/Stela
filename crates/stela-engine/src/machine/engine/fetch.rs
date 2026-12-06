@@ -191,6 +191,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
         };
         self.salt_clock += 1;
         self.salt_uses[(number % chain::LOOKUP_SALTS as u64) as usize] = self.salt_clock;
+        self.recent_serial += 1;
         self.recent[half].rotate_right(1);
         self.recent[half][0] = Some(Recent {
             el,

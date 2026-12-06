@@ -75,8 +75,94 @@ pub(super) fn grow_table(
 }
 
 impl<H: Host, D: Devices> Machine<H, D> {
+    /// The block to run at `pc`, compiled if need be, or the exception or
+    /// checked instruction the fetch found instead. Most fetches find their
+    /// block through the ITLB and the block table in contexts the last
+    /// fetch published already ([`Self::fetch_found`], inline); the rest
+    /// take the full fetch, out of line.
+    #[inline]
     pub(super) fn fetch_block(&mut self, pc: u64, single: bool) -> Result<Fetched, Stop> {
         self.linked_at_install = None;
+        if !single && let Some(index) = self.fetch_found(pc) {
+            return Ok(Fetched::Block(index));
+        }
+        self.fetch_block_full(pc, single)
+    }
+
+    /// The full fetch's fast path ([`FetchPath::Fast`] and
+    /// [`FetchPath::FastBtype`]) without numbering the contexts again: the
+    /// block of `pc` when the ITLB holds its page and the block table its
+    /// entry in the contexts the last full fetch numbered and published,
+    /// which the recent contexts would give again ([`FetchContexts`]), and
+    /// no refill waits. `None` leaves the fetch to the full one, having
+    /// changed nothing it would not change the same way.
+    #[inline]
+    fn fetch_found(&mut self, pc: u64) -> Option<usize> {
+        // Derived state that went (an impdef or control write) is derived
+        // anew by the full fetch, and its variant with it: no use trying.
+        if !self.dropped_refills.is_empty()
+            || !self.refills.is_empty()
+            || self.memory_checks.is_none()
+            || self.native_system.is_none()
+        {
+            return None;
+        }
+        let memo = self.fetch_contexts?;
+        let el = self.cpu.pstate.el | u8::from(self.cpu.pstate.guarded) << 4;
+        if memo.el != el
+            || memo.serial != self.recent_serial
+            || memo.epochs != [self.fetch_epoch(0), self.fetch_epoch(1)]
+            || self.chain.contexts() != memo.contexts
+            || self.chain.masks() != memo.masks
+            || self.held_fetch_variant(false) != Some(memo.variant)
+        {
+            return None;
+        }
+        if self
+            .direct_exit
+            .is_some_and(|(_, _, target, _)| target != pc)
+        {
+            self.direct_exit = None;
+        }
+        let (key, slot, held_in) = self.current_entry(pc)?;
+        let table = &self.code.table;
+        let target = table.find(table.slot(pc, key), pc, key);
+        let btype = self.cpu.pstate.btype;
+        if target.pc != pc || target.key != key || target.targets & (1 << btype) == 0 {
+            return None;
+        }
+        // A refilled entry this fetch reaches is its page's demand.
+        self.note_refill_hit(pc, slot, held_in);
+        self.landing_admitted = btype != 0;
+        let path = if btype == 0 {
+            FetchPath::Fast
+        } else {
+            FetchPath::FastBtype
+        };
+        self.statistics.fetch_paths[path as usize] += 1;
+        self.statistics.fetches[0] += 1;
+        self.statistics.fetches_kept_contexts += 1;
+        self.link_direct_exit(pc);
+        self.entered(target.block as usize);
+        Some(target.block as usize)
+    }
+
+    /// Publish `contexts`, numbered for a fetch at `el` in variant
+    /// `variant`, and remember them for [`Self::fetch_found`].
+    fn publish_fetch_contexts(&mut self, el: u8, variant: VariantId, contexts: [u64; 2]) {
+        self.chain.set_contexts(contexts);
+        self.fetch_contexts = Some(FetchContexts {
+            el,
+            variant,
+            epochs: [self.fetch_epoch(0), self.fetch_epoch(1)],
+            serial: self.recent_serial,
+            contexts,
+            masks: self.chain.masks(),
+        });
+    }
+
+    #[inline(never)]
+    fn fetch_block_full(&mut self, pc: u64, single: bool) -> Result<Fetched, Stop> {
         let (context, context_id) = self.fetch_variant(single);
         // The numbers of the fetch's variant in either page guard, for every
         // page the fetch takes ([`Self::numbered_page_variant`]).
@@ -84,7 +170,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
         numbers[usize::from(context.guarded_page)] = Some(context_id);
         let el = self.cpu.pstate.el | u8::from(self.cpu.pstate.guarded) << 4;
         let contexts = self.numbered_contexts(el, context, context_id);
-        self.chain.set_contexts(contexts);
+        self.publish_fetch_contexts(el, context_id, contexts);
         if !self.dropped_refills.is_empty() || !self.refills.is_empty() {
             let refilling = self.host.counter();
             if !self.dropped_refills.is_empty() {
@@ -155,7 +241,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
         // up, in their successors.
         if self.translation_generation != generation {
             let contexts = self.numbered_contexts(el, context, context_id);
-            self.chain.set_contexts(contexts);
+            self.publish_fetch_contexts(el, context_id, contexts);
         }
         let current = Variant {
             guarded_page: self.fetch_guarded(pc),
@@ -1420,25 +1506,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
     /// of either derives them anew, which moves `derived_version`), FP's
     /// trap, SVCR.SM, the timing tier and the registry.
     pub(super) fn fetch_variant(&mut self, single: bool) -> (Variant, VariantId) {
-        let fp = self.floating_point_enabled();
-        if self.memory_checks.is_none() {
-            self.memory_checks();
-        }
-        if self.native_system.is_none() {
-            self.native_system();
-        }
-        let inputs = FetchInputs {
-            version: self.derived_version,
-            registry: Arc::as_ptr(&self.variants) as usize,
-            fp,
-            single,
-            scalable: self
-                .cpu
-                .scalable
-                .is_some()
-                .then(|| self.cpu.svcr() & 1 != 0),
-            timing: self.cpu.pstate.dit && self.timing_target().is_some(),
-        };
+        let inputs = self.fetch_inputs(single);
         if let Some((held, variant, id)) = self.fetch_variant
             && held == inputs
         {
@@ -1449,6 +1517,42 @@ impl<H: Host, D: Devices> Machine<H, D> {
         let id = self.variant_id(variant);
         self.fetch_variant = Some((inputs, variant, id));
         (variant, id)
+    }
+
+    /// The number [`Self::fetch_variant`] would give from what it holds,
+    /// without copying the variant, or `None` when it would derive it anew.
+    #[inline]
+    fn held_fetch_variant(&mut self, single: bool) -> Option<VariantId> {
+        let inputs = self.fetch_inputs(single);
+        match self.fetch_variant {
+            Some((held, _, id)) if held == inputs => Some(id),
+            _ => None,
+        }
+    }
+
+    /// What a fetch's variant derives from ([`FetchInputs`]), deriving the
+    /// memory checks and native System features first if they went.
+    #[inline]
+    fn fetch_inputs(&mut self, single: bool) -> FetchInputs {
+        let fp = self.floating_point_enabled();
+        if self.memory_checks.is_none() {
+            self.memory_checks();
+        }
+        if self.native_system.is_none() {
+            self.native_system();
+        }
+        FetchInputs {
+            version: self.derived_version,
+            registry: Arc::as_ptr(&self.variants) as usize,
+            fp,
+            single,
+            scalable: self
+                .cpu
+                .scalable
+                .is_some()
+                .then(|| self.cpu.svcr() & 1 != 0),
+            timing: self.cpu.pstate.dit && self.timing_target().is_some(),
+        }
     }
 
     /// `variant`'s id, added to [`Self::variants`] the first time by

@@ -1,5 +1,8 @@
 //! Lane moves and permutes. All inputs are read before the destination is written.
-use super::{Host, commit, packed, packed_imm, read_vector, vector_offset};
+use super::{
+    Host, commit, finish, packed, packed_imm, read_vector, three, vector_destination,
+    vector_offset, vector_source,
+};
 use crate::x86_64::asm::{Alu, Code, Cond, Disp, Gpr, Mem, Rm, ShiftOp, Size, vector_extensions};
 use crate::x86_64::isa::ShiftOpcode;
 use crate::x86_64::simd::encode::guest;
@@ -21,9 +24,12 @@ const SWAP_WORDS_IN_DWORDS: u8 = 0xb1;
 const REVERSE_MASK: u8 = 2;
 const TABLE_INDEX_VECTOR: u8 = 1;
 const TABLE_BIAS_VECTOR: u8 = 2;
+/// The derived-bank keys of the REV masks ([`reverse_key`]).
+const REVERSE_KEY: u32 = 0x1_0000;
 
-/// REV32 Vd.16B is a one-source permutation. First swap bytes within
-/// words, then swap the two words of each dword with SSE2 shuffles.
+/// REV32 Vd.16B is a one-source permutation. Without SSSE3, first swap
+/// bytes within words, then swap the two words of each dword with SSE2
+/// shuffles.
 fn reverse_dwords(code: &mut Code, destination: u8, source: u8) {
     read_vector(code, source, 0);
     packed(code, Host::MoveAligned, 1, 0);
@@ -48,7 +54,8 @@ fn reverse_dword_operands(instruction: &Instruction) -> Option<(u8, u8)> {
 }
 
 /// Use one SSSE3 mask for a short sequence of REV32 Vd.16B operations.
-/// Each row still owns its frame load and commit, including aliased inputs.
+/// Each row still reads its source and writes its destination itself,
+/// including aliased inputs.
 pub(in crate::x86_64) fn emit_reverse_dword_run(
     code: &mut Code,
     source_map: &mut Vec<(GuestAddress, usize)>,
@@ -56,6 +63,10 @@ pub(in crate::x86_64) fn emit_reverse_dword_run(
     target: TargetCpu,
 ) -> Option<(usize, u8)> {
     debug_assert!(target.supports(TargetCpu::Ssse3));
+    // Where the derived bank keeps the mask, each is one VPSHUFB alone.
+    if banked(code, target) {
+        return None;
+    }
     let [first, second, ..] = instructions else {
         return None;
     };
@@ -77,12 +88,85 @@ pub(in crate::x86_64) fn emit_reverse_dword_run(
         if index == 0 {
             constant(code, REVERSE_MASK, REVERSE_DWORD_BYTES);
         }
-        read_vector(code, source, 0);
-        Host::ByteShuffle.register(code, 0, REVERSE_MASK, target);
-        commit(code, destination, 0);
+        shuffle_bytes(code, destination, source, REVERSE_MASK, target);
         last = Some((index + 1, destination));
     }
     last
+}
+
+/// Whether one-register permutes take their masks from the block's
+/// derived bank ([`Code::derive`]): AVX-512 with BW where the block keeps
+/// vectors in registers.
+fn banked(code: &Code, target: TargetCpu) -> bool {
+    three::derived_bank(target) && code.vector_cache().active()
+}
+
+/// The derived-bank key of the mask of `selection`, a REV16, REV32 or
+/// REV64: its vector, container and element bytes.
+fn reverse_key(selection: &[u8; 16]) -> Option<u32> {
+    for bytes in [8_u8, 16] {
+        for container in [2_u8, 4, 8] {
+            for lane in [1_u8, 2, 4].into_iter().filter(|lane| *lane < container) {
+                let mut reverse = [255; 16];
+                for i in 0..bytes {
+                    reverse[usize::from(i)] = i / container * container + container
+                        - lane
+                        - (i % container / lane) * lane
+                        + i % lane;
+                }
+                if reverse == *selection {
+                    return Some(
+                        REVERSE_KEY
+                            | u32::from(bytes) << 8
+                            | u32::from(container) << 4
+                            | u32::from(lane),
+                    );
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Guest vector `destination` = guest vector `source` shuffled by the mask
+/// in `mask`: one VPSHUFB, or PSHUFB after a copy.
+fn shuffle_bytes(code: &mut Code, destination: u8, source: u8, mask: u8, target: TargetCpu) {
+    let from = vector_source(code, source, 0);
+    let destination = vector_destination(code, destination, 0);
+    if mask >= crate::x86_64::vector_cache::FIRST_DERIVED {
+        three::evex_three(code, Host::ByteShuffle, destination.xmm, from, mask);
+    } else {
+        three::three(code, Host::ByteShuffle, destination.xmm, from, mask, target);
+    }
+    finish(code, destination);
+}
+
+/// A permutation of the bytes of one register (REV16, REV32 and REV64,
+/// and ZIP, UZP and TRN of a register with itself) with SSSE3: one PSHUFB of
+/// its mask, where a byte past the vector or 255 selects zero. A REV's mask
+/// stays in the derived bank for the block where there is one.
+fn permute_one(
+    code: &mut Code,
+    destination: u8,
+    source: u8,
+    selection: [u8; 16],
+    target: TargetCpu,
+) {
+    let mask = selection.map(|index| if index == 255 { 0x80 } else { index % 16 });
+    let held = match reverse_key(&selection) {
+        Some(key) if banked(code, target) => {
+            let key = crate::x86_64::vector_cache::Derived { key, source: None };
+            code.derive(key, |code, host| {
+                constant(code, REVERSE_MASK, mask);
+                three::evex_move(code, host, REVERSE_MASK);
+            })
+        }
+        _ => {
+            constant(code, REVERSE_MASK, mask);
+            REVERSE_MASK
+        }
+    };
+    shuffle_bytes(code, destination, source, held, target);
 }
 
 /// Load the 16 `bytes` into `xmm` without a constant pool (clobbers RCX and
@@ -395,6 +479,12 @@ fn permutation(
     selection: [u8; 16],
     target: TargetCpu,
 ) {
+    if target >= TargetCpu::Ssse3
+        && (left == right || selection.iter().all(|&index| index < 16 || index == 255))
+    {
+        permute_one(code, destination, left, selection, target);
+        return;
+    }
     if selection == REVERSE_DWORD_BYTES && !code.constant_time() {
         reverse_dwords(code, destination, left);
         return;

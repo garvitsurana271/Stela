@@ -849,6 +849,12 @@ fn emit_selected(
     // The vector use of the instruction after the one being emitted, which
     // is the next one emitted unless a group takes it.
     let mut next_class: Option<(usize, VectorUse)> = None;
+    // With Intel SHA, the SHA-256 state the hash rounds leave in Intel's
+    // layout ([`super::simd::sha256::Rounds`]), and the row up to which it
+    // knows what the block emitted.
+    let mut sha_rounds = (fuse_simd && target.supports(crate::TargetCpu::Sha))
+        .then(super::simd::sha256::Rounds::new);
+    let mut sha_seen = 0;
     for copy in 0..if self_loop.is_some() { 2_usize } else { 1 } {
         if copy == 0
             && self_loop.is_some()
@@ -883,6 +889,22 @@ fn emit_selected(
         // A region keeps its own landings (`region_landings`).
         loop_exits.landings[copy] = vec![None; instructions.len() + 1];
         while cursor < instructions.len() {
+            // The row emitted alone since, if one was; a group's rows, a
+            // second copy and a landing leave nothing known.
+            if let Some(rounds) = sha_rounds.as_mut() {
+                match cursor.checked_sub(sha_seen) {
+                    Some(0) => {}
+                    Some(1) => {
+                        let operation = &instructions[sha_seen].operation;
+                        rounds.after(operation, preserves_held_vectors(operation));
+                    }
+                    _ => rounds.reset(),
+                }
+                sha_seen = cursor;
+                if landing[cursor] {
+                    rounds.reset();
+                }
+            }
             if let Some(borrow) = pending
                 && (landing[cursor]
                     || (region.is_none() && joins.iter().any(|&(at, _)| at == cursor))
@@ -1018,7 +1040,31 @@ fn emit_selected(
                     run_emitted = cursor;
                 }
             }
-            if fuse_simd && let Some(group) = super::simd::sha256::HashGroup::recognize(window) {
+            if let Some(rounds) = sha_rounds.as_mut()
+                && let Operation::Simd(Simd::Sha256(operand)) = instructions[cursor].operation
+                && matches!(
+                    operand.kind,
+                    crate::aarch64::simd::sha256::Kind::Hash
+                        | crate::aarch64::simd::sha256::Kind::Hash2
+                )
+            {
+                let instruction = &instructions[cursor];
+                block.source_map.push((instruction.pc, code.len()));
+                code.set_instruction(block.source_map.len() - 1);
+                rounds.emit(code, &operand, target);
+                // Only XMM registers and V homes and slots change.
+                bases.after(instruction, None);
+                emitted_alone = true;
+                cursor += 1;
+                sha_seen = cursor;
+                continue;
+            }
+            // With Intel SHA, the rounds above pair SHA256H and SHA256H2
+            // wherever they are.
+            if fuse_simd
+                && sha_rounds.is_none()
+                && let Some(group) = super::simd::sha256::HashGroup::recognize(window)
+            {
                 let (offsets, count, result) = group.emit(code, target);
                 block.source_map.extend(
                     instructions[cursor..cursor + count]

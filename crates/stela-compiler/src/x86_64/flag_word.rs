@@ -7,6 +7,12 @@
 //! gives. Three instructions form it and leave the host flags with the same
 //! meaning, so the next instruction may branch on them.
 //!
+//! A capture stores all of EAX and a reload takes the whole dword, as Zen 4
+//! renames a dword store and load of one address like a register move, and
+//! a word store and load not (5.4 against 10.6 cycles from capture to
+//! restore). Bits 16 to 31 of the word are what EAX held there; every reader
+//! takes the four flag bits alone.
+//!
 //! Within a block the word may lag: a flag setter whose readers follow it
 //! leaves NZCV in the host flags alone, and the block stores the word
 //! before anything else needs it ([`capture`]).
@@ -176,10 +182,10 @@ pub(super) fn drop_capture(code: &mut Code, range: core::ops::Range<usize>) {
     }
 }
 
-/// `mov word [rdi+GuestState.nzcv],ax`. Only a capture ends so, which leaves
-/// the host flags meaning what the word does.
+/// `mov dword [rdi+GuestState.nzcv],eax`. Only a capture ends so, which
+/// leaves the host flags meaning what the word does.
 pub(super) fn store_captured(asm: &mut Asm) {
-    asm.with_flags(0, |asm, word| asm.mov_store(Size::Word, word, Rax));
+    asm.with_flags(0, |asm, word| asm.mov_store(Size::Dword, word, Rax));
 }
 
 /// [`capture_in_rax`] and [`store_captured`], or nothing where the code
@@ -236,9 +242,7 @@ pub(super) fn carry(asm: &mut Asm, arm_bit: u8) {
 /// `register` = the guest's Arm NZCV, from the word.
 pub(super) fn load_arm(code: &mut Code, register: Gpr) {
     let mut asm = code.asm();
-    asm.with_flags(0, |asm, word| {
-        asm.movzx(Size::Dword, register, Size::Word, word);
-    });
+    asm.with_flags(0, |asm, word| asm.mov_load(Size::Dword, register, word));
     unpack(&mut asm, register);
 }
 
@@ -327,9 +331,7 @@ pub(super) fn host_condition(code: &mut Code, condition: u8, borrow: &mut bool) 
 
 /// The host flags as the word has them.
 fn restore(asm: &mut Asm) {
-    asm.with_flags(0, |asm, word| {
-        asm.movzx(Size::Dword, Rax, Size::Word, word);
-    });
+    asm.with_flags(0, |asm, word| asm.mov_load(Size::Dword, Rax, word));
     // OF = AL.
     asm.alu_byte_imm(Alu::Add, Rm::Reg(Rax), 0x7f);
     asm.sahf();
@@ -359,6 +361,31 @@ mod tests {
                 ],
             );
         }
+    }
+
+    /// A capture stores EAX whole and a restore and the conversion to Arm's
+    /// word load the dword, which Zen 4 renames through memory, where a
+    /// word store and load cost twice the latency.
+    #[test]
+    fn the_word_is_stored_and_loaded_as_a_dword() {
+        let nzcv = (core::mem::offset_of!(crate::GuestState, nzcv) as u32).to_le_bytes();
+        let mut code = Code::pinned();
+        capture(&mut code, true);
+        // cmc; lahf; seto al; mov [rdi+nzcv],eax
+        let mut store = alloc::vec![0xf5, 0x9f, 0x0f, 0x90, 0xc0, 0x89, 0x87];
+        store.extend(nzcv);
+        assert_eq!(&code[..], &store[..]);
+        let mut code = Code::pinned();
+        condition(&mut code, 12, false); // GT, from the word
+        // mov eax,[rdi+nzcv]; add al,0x7f; sahf
+        let mut load = alloc::vec![0x8b, 0x87];
+        load.extend(nzcv);
+        load.extend([0x80, 0xc0, 0x7f, 0x9e]);
+        assert_eq!(&code[..], &load[..]);
+        let mut code = Code::pinned();
+        load_arm(&mut code, Rcx);
+        assert!(code.starts_with(&[0x8b, 0x8f]));
+        assert_eq!(code[2..6], nzcv);
     }
 
     /// LAHF leaves AF, PF and its fixed bit in AH.

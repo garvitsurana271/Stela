@@ -251,6 +251,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
             self.statistics.lookup_forgets[0] += 1;
             self.spaces[half].retain(|space| !same_asid(space, asid));
             self.recent[half] = [None; RECENT];
+            self.recent_serial += 1;
         }
         self.advance_table_generation();
     }
@@ -274,6 +275,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
             if self.spaces[half].retain(|space| space.regime == regime) != 0 {
                 self.statistics.lookup_forgets[1] += 1;
                 self.recent[half] = [None; RECENT];
+                self.recent_serial += 1;
                 forgot = true;
             }
         }
@@ -301,6 +303,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
             self.forget_kept_records(half);
             self.spaces[half].clear();
             self.recent[half] = [None; RECENT];
+            self.recent_serial += 1;
             // The upper half's live contexts may hold lower-half global
             // pages (`itlb_context`), which TLBIs by VA must still reach
             // through what the lower half's fetches recorded.

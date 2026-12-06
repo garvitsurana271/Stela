@@ -343,6 +343,189 @@ fn interleaved_sha256_rounds_keep_their_vectors_in_homes() {
     }
 }
 
+/// XNU's SHA-256 block update (kernel fffffe000b9c8384, its loop body
+/// before `subs x1,x1,#1`): the message and constant loads from X2 and X3,
+/// REV32s, the schedule between each SHA256H and its SHA256H2, and the
+/// state's feed-forward adds, as the boot's bytes in hex.
+const XNU_SHA256: &str = concat!(
+    "4000c03d541eb24e7500c03d7242045e4104c03d0008206e4208c03d9352045e430cc03d",
+    "0484b54e7604c03d541eb24e420001917242055e7708c03d2108206e780cc03d9352055e",
+    "2584b64e541eb24e7242065e4208206e9352065e4684b74e541eb24e7242075e6308206e",
+    "9352075e6784b84e1286b24e3386b34e501eb24e711eb34e541eb24e7510c03d2028285e",
+    "7614c03d7242045e7718c03d4060035e781cc03d9352045e0484b54e541eb24e4128285e",
+    "7242055e6160005e9352055e2584b64e541eb24e6228285e7242065e0260015e9352065e",
+    "4684b74e541eb24e0328285e7242075e2360025e9352075e6784b84e541eb24e7520c03d",
+    "2028285e7624c03d7242045e7728c03d4060035e782cc03d9352045e0484b54e541eb24e",
+    "4128285e7242055e6160005e9352055e2584b64e541eb24e6228285e7242065e0260015e",
+    "9352065e4684b74e541eb24e0328285e7242075e2360025e9352075e6784b84e541eb24e",
+    "7530c03d2028285e7634c03d7242045e7738c03d4060035e783cc03d9352045e0484b54e",
+    "541eb24e4128285e7242055e6160005e9352055e2584b64e541eb24e6228285e7242065e",
+    "0260015e9352065e4684b74e541eb24e0328285e7242075e2360025e9352075e6784b84e",
+);
+
+/// The instruction words of [`XNU_SHA256`].
+fn xnu_sha256() -> Vec<u32> {
+    let hex = XNU_SHA256.as_bytes();
+    let digit = |at: usize| char::from(hex[at]).to_digit(16).unwrap();
+    (0..hex.len() / 8)
+        .map(|word| {
+            (0..4).fold(0, |value, byte| {
+                let at = word * 8 + byte * 2;
+                value | (digit(at) << 4 | digit(at + 1)) << (byte * 8)
+            })
+        })
+        .collect()
+}
+
+/// One step of SHA-256 rounds in XNU's order, with `filler` rows between
+/// its instructions: the ABCD copy, SHA256SU0, SHA256H, SHA256SU1,
+/// SHA256H2 and the next WK. `step` picks the schedule registers.
+fn sha256_step(step: u32, filler: &mut dyn FnMut() -> Vec<u32>) -> Vec<u32> {
+    let (a, b, c, d) = (step % 4, (step + 1) % 4, (step + 2) % 4, (step + 3) % 4);
+    let k = 4 + step % 4;
+    let mut words = vec![];
+    for word in [
+        0x4eb2_1e54,                                      // mov v20.16b,v18.16b
+        0x5e28_2800 | b << 5 | a,                         // sha256su0 va.4s,vb.4s
+        0x5e00_4000 | k << 16 | 19 << 5 | 18,             // sha256h q18,q19,vk.4s
+        0x5e00_6000 | d << 16 | c << 5 | a,               // sha256su1 va.4s,vc.4s,vd.4s
+        0x5e00_5000 | k << 16 | 20 << 5 | 19,             // sha256h2 q19,q20,vk.4s
+        0x4ea0_8400 | (21 + step % 4) << 16 | a << 5 | k, // add vk.4s,va.4s,v21+.4s
+    ] {
+        words.push(word);
+        words.extend(filler());
+    }
+    words
+}
+
+/// Run `words` as a system-mode block for `target` and as the frame layout
+/// with the scalar rounds, with X1, X2 and X3 into guest memory: the same
+/// state, memory and exit. Returns the system block's code.
+#[cfg(all(target_arch = "x86_64", any(target_os = "macos", target_os = "linux")))]
+fn same_as_scalar_rounds(words: &[u32], target: TargetCpu, random: &mut Random) -> Vec<u8> {
+    let instructions = lift(words);
+    let end = GuestAddress(0x1000 + 4 * words.len() as u64);
+    let frame = emit(&instructions, None, end);
+    let (entered, block) = system(&instructions, end, target);
+    let mut memory = [0; WORDS];
+    let mut state = initial(random, &mut memory);
+    let mut expected_memory = memory;
+    let mut expected = state.clone();
+    let base = |memory: &mut Memory| memory.as_mut_ptr() as u64;
+    for (state, base) in [
+        (&mut state, base(&mut memory)),
+        (&mut expected, base(&mut expected_memory)),
+    ] {
+        // X2 the message, X3 the constants, in guest memory.
+        state.x[1] = base;
+        state.x[2] = base;
+        state.x[3] = base + 128;
+    }
+    let expected_exit = native::run(&frame.x86_64_code, &mut expected);
+    let exit = native::run(&entered, &mut state);
+    for (state, base) in [
+        (&mut state, base(&mut memory)),
+        (&mut expected, base(&mut expected_memory)),
+    ] {
+        for register in 1..4 {
+            state.x[register] = state.x[register].wrapping_sub(base);
+        }
+    }
+    assert_eq!(exit, expected_exit, "{target:?}: {words:08x?}");
+    assert_eq!(state, expected, "{target:?}: {words:08x?}");
+    assert_eq!(memory, expected_memory, "{target:?}: {words:08x?}");
+    block.x86_64_code
+}
+
+/// SHA256RNDS2 instructions in `code`.
+fn round_pairs(code: &[u8]) -> usize {
+    code.windows(3)
+        .filter(|bytes| *bytes == [0x0f, 0x38, 0xcb])
+        .count()
+}
+
+/// With Intel SHA, the hash rounds keep the state in Intel's layout from
+/// one step to the next ([`crate::x86_64::simd::sha256::Rounds`]): each
+/// SHA256H2 after its SHA256H takes the result SHA256H's rounds computed,
+/// however far apart, so each step runs SHA256RNDS2 twice, not four times.
+/// XNU's block update, steps with rows between their instructions that
+/// keep the state (vector moves, adds and permutes, the schedule, general
+/// register arithmetic) and rows that end it or change what the SHA256H2
+/// reads (loads, an uncached multiply, writes of its ABCD copy, EFGH or WK
+/// between the pair) all run as the frame layout with the scalar rounds.
+#[cfg(all(target_arch = "x86_64", any(target_os = "macos", target_os = "linux")))]
+#[test]
+fn sha256_rounds_keep_intel_state_between_steps() {
+    let host = TargetCpu::detect();
+    let targets: Vec<TargetCpu> = [
+        TargetCpu::Sha,
+        TargetCpu::Ssse3.with_sha(),
+        TargetCpu::X86_64_V3.with_sha(),
+        host,
+    ]
+    .into_iter()
+    .filter(|target| target.supports(TargetCpu::Sha) && host.supports(*target))
+    .collect();
+    assert!(!targets.is_empty() || !host.supports(TargetCpu::Sha));
+    let mut random = Random(0x6a09_e667_bb67_ae85);
+    for &target in &targets {
+        // XNU's update: of its 16 SHA256H2s, the 11 with no load between
+        // them and their SHA256H take its result.
+        let words = xnu_sha256();
+        assert_eq!(words.len(), 117);
+        let code = same_as_scalar_rounds(&words, target, &mut random);
+        assert_eq!(round_pairs(&code), 2 * 16 + 2 * 5, "{target:?}");
+        // Steps whose rows only keep the state: two SHA256RNDS2 a step.
+        for _ in 0..20 {
+            let mut words = vec![];
+            let mut filler = || -> Vec<u32> {
+                match random.below(8) {
+                    0 => vec![0x4eab_8549], // add v9.4s,v10.4s,v11.4s
+                    1 => vec![0x4eac_1d89], // mov v9.16b,v12.16b
+                    2 => vec![0x6e20_09ad], // rev32 v13.16b,v13.16b
+                    3 => vec![0x9100_0400], // add x0,x0,#1
+                    4 => vec![0x4e20_19ce], // rev16 v14.16b,v14.16b
+                    _ => vec![],
+                }
+            };
+            for step in 0..8 {
+                words.extend(sha256_step(step, &mut filler));
+            }
+            let code = same_as_scalar_rounds(&words, target, &mut random);
+            assert_eq!(round_pairs(&code), 2 * 8, "{target:?}: {words:08x?}");
+        }
+        // Rows that end the state or change a pair's inputs, at random.
+        for _ in 0..300 {
+            let mut words = vec![];
+            let mut filler = || -> Vec<u32> {
+                match random.below(24) {
+                    0 => vec![0x4eab_8549],  // add v9.4s,v10.4s,v11.4s
+                    1 => vec![0x6e20_09ad],  // rev32 v13.16b,v13.16b
+                    2 => vec![0x3dc0_0435],  // ldr q21,[x1,#16]
+                    3 => vec![0x4ea9_9d29],  // mul v9.4s,v9.4s,v9.4s
+                    4 => vec![0x4ea9_1d34],  // mov v20.16b,v9.16b
+                    5 => vec![0x4ea9_1d33],  // mov v19.16b,v9.16b
+                    6 => vec![0x4eb2_1e49],  // mov v9.16b,v18.16b
+                    7 => vec![0x4eb3_1e74],  // mov v20.16b,v19.16b
+                    8 => vec![0x4ea4_8484],  // add v4.4s,v4.4s,v4.4s
+                    9 => vec![0x4eb2_1e45],  // mov v5.16b,v18.16b
+                    10 => vec![0x0ea9_1d34], // mov v20.8b,v9.8b
+                    11 => vec![0x5e14_4272], // sha256h q18,q19,v20.4s
+                    12 => vec![0x5e12_5293], // sha256h2 q19,q20,v18.4s
+                    13 => vec![0x5e13_4012], // sha256h q18,q0,v19.4s
+                    14 => vec![0xb400_0805], // cbz x5,.+0x100
+                    15 => vec![0x4ea2_1c41], // mov v1.16b,v2.16b
+                    _ => vec![],
+                }
+            };
+            for step in 0..6 {
+                words.extend(sha256_step(step, &mut filler));
+            }
+            same_as_scalar_rounds(&words, target, &mut random);
+        }
+    }
+}
+
 #[cfg(all(target_arch = "x86_64", any(target_os = "macos", target_os = "linux")))]
 fn run_random_blocks(target: TargetCpu, cases: usize) {
     let mut random = Random(0x9e37_79b9_7f4a_7c15);

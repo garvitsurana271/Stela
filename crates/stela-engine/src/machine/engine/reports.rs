@@ -756,6 +756,14 @@ pub struct Statistics {
     /// Pages of compiled code an IC IVAU made stale.
     pub code_invalidations: u64,
     pub waits: u64,
+    /// Schedules that went past the run loop's quick answer
+    /// (`Machine::schedule_pass`): a slice ended, a wait, a pause or a
+    /// switch. Every other full step's schedule was a few loads.
+    pub schedule_passes: u64,
+    /// Fetches that found their block through the ITLB and the block table
+    /// in the contexts the fetch before published, without numbering them
+    /// again (`Machine::fetch_found`): of `fetch_paths`' first two.
+    pub fetches_kept_contexts: u64,
     /// Changes of the running PE.
     pub switches: u64,
     /// Translation control writes that dropped every cached translation.
@@ -1101,6 +1109,8 @@ impl core::ops::AddAssign for Statistics {
             lost_installs,
             code_invalidations,
             waits,
+            schedule_passes,
+            fetches_kept_contexts,
             switches,
             translation_changes,
             tlb_maintenance,
@@ -1282,6 +1292,8 @@ impl core::ops::AddAssign for Statistics {
             (&mut self.lost_installs, lost_installs),
             (&mut self.code_invalidations, code_invalidations),
             (&mut self.waits, waits),
+            (&mut self.schedule_passes, schedule_passes),
+            (&mut self.fetches_kept_contexts, fetches_kept_contexts),
             (&mut self.switches, switches),
             (&mut self.translation_changes, translation_changes),
             (&mut self.tlb_maintenance, tlb_maintenance),

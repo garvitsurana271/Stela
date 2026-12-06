@@ -254,6 +254,9 @@ pub struct NativeHost {
     runner: NativeRunner,
     entry: NativeMapping,
     vector: u64,
+    /// The step loop's profile clock under step timing (`Host::profile_ticks`):
+    /// none reads 0, as the default host's does.
+    pub profile_clock: Option<fn() -> u64>,
 }
 impl NativeHost {
     pub fn lower_synchronous(&self) -> u64 {
@@ -437,6 +440,9 @@ impl Host for NativeHost {
     fn counter(&mut self) -> u64 {
         0
     }
+    fn profile_ticks(&mut self) -> u64 {
+        self.profile_clock.map_or(0, |clock| clock())
+    }
     fn arm_timer(&mut self, _: Option<u64>) {}
     fn wait_for_interrupt(&mut self) {
         panic!("store validation never waits")
@@ -509,6 +515,7 @@ pub fn machine(
         runner: NativeRunner::new(vec![])?,
         entry: NativeMapping::new(&stela_compiler::x86_64::pinned::entry())?,
         vector: vector.0,
+        profile_clock: None,
     };
     let mut machine = Machine::new(cpu, host, NoDevices, profile, target);
     machine.set_breakpoints(&[

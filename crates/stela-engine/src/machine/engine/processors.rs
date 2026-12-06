@@ -297,13 +297,22 @@ impl<H: Host, D: Devices> Machine<H, D> {
             .is_some_and(|hub| hub.take_host_call(self.current))
     }
 
+    /// The run loop's schedule at every full step. Nearly every call finds
+    /// nothing: no mail, start or host call, and the running PE keeps its
+    /// slice. That answer is the few loads and compares here, inline; the
+    /// pass that ends a slice or waits is [`Self::schedule_pass`], out of
+    /// line, so its frame (about 180 KiB, which the stack probe touched a
+    /// page at a time on every call) is set up only when it runs.
+    #[inline]
     pub(super) fn schedule_with_deadline(
         &mut self,
         run_deadline: Option<super::budget::Deadline>,
     ) -> Step {
         self.mark_progress();
         if self.parallel.is_some() {
-            self.forward_power()?;
+            if !self.forwarded_power.is_empty() {
+                self.forward_power()?;
+            }
             self.read_mail()?;
         }
         self.take_starts()?;
@@ -317,6 +326,14 @@ impl<H: Host, D: Devices> Machine<H, D> {
         {
             return Ok(());
         }
+        self.schedule_pass(run_deadline)
+    }
+
+    /// [`Self::schedule_with_deadline`] past its quick answer: end the
+    /// slice, wait or switch PEs.
+    #[inline(never)]
+    fn schedule_pass(&mut self, run_deadline: Option<super::budget::Deadline>) -> Step {
+        self.statistics.schedule_passes += 1;
         let work = self.work();
         self.clock.end_slice(|| self.host.counter(), work);
         let paused = self.processor_paused(self.current);

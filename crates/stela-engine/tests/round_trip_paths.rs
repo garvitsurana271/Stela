@@ -1,5 +1,8 @@
 //! The engine round trip's quick paths: a full step's schedule that finds
-//! nothing to do answers without its pass.
+//! nothing to do answers without its pass, and a fetch that finds its
+//! block through the ITLB and the block table in the contexts the fetch
+//! before published answers without numbering them again; a change that
+//! forgets the contexts leaves no fetch through the kept ones.
 #![cfg(all(
     feature = "test-support",
     feature = "std",
@@ -21,6 +24,7 @@ use store_host::{Mapping, NativeHost, machine};
 
 const ITERATIONS: u64 = 2000;
 const MSR_SPSEL_0: u32 = 0xd500_40bf;
+const TLBI_VMALLE1: u32 = 0xd508_871f;
 
 struct NoKick;
 impl Kick for NoKick {
@@ -99,3 +103,45 @@ fn a_parallel_pe_s_round_trips_fit_a_small_stack() -> Result<()> {
 /// with the quick answers (320 overflowed) and more than 640 KiB without
 /// them (1 MiB passed).
 const SMALL_STACK: usize = 480 << 10;
+
+/// The fetch after each System exit finds its block through the contexts
+/// the fetch before it published, serialized and parallel alike.
+#[test]
+fn fetches_after_system_exits_find_their_block_in_the_kept_contexts() -> Result<()> {
+    for parallel in [false, true] {
+        let machine = run_at_el1(MSR_SPSEL_0, parallel)?;
+        let statistics = &machine.statistics;
+        ensure!(
+            statistics.fetches_kept_contexts >= ITERATIONS - 4,
+            "parallel {parallel}: {statistics:?}"
+        );
+        // Each is a fast-path fetch, counted as the full fetch's would be.
+        ensure!(
+            statistics.fetch_paths[0] + statistics.fetch_paths[1]
+                >= statistics.fetches_kept_contexts,
+            "parallel {parallel}: {statistics:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A TLBI of everything at every iteration forgets the contexts the fetch
+/// before published: no fetch after one goes through them, and the loop
+/// still runs to its end. The one fetch between two full ones with no
+/// flush between them, the first `b.ne` back before it is linked, may.
+#[test]
+fn a_whole_flush_leaves_no_kept_contexts_to_fetch_through() -> Result<()> {
+    for parallel in [false, true] {
+        let machine = run_at_el1(TLBI_VMALLE1, parallel)?;
+        let statistics = &machine.statistics;
+        ensure!(
+            statistics.exit_kinds.iter().sum::<u64>() >= ITERATIONS,
+            "parallel {parallel}: {statistics:?}"
+        );
+        ensure!(
+            statistics.fetches_kept_contexts <= 2,
+            "parallel {parallel}: {statistics:?}"
+        );
+    }
+    Ok(())
+}

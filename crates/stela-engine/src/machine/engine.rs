@@ -694,6 +694,22 @@ struct Recent {
 /// own, the guarded page's beside it, and a translated or tagged page's.
 const VARIANT_MEMO: usize = 4;
 
+/// Both halves' lookup contexts a full fetch numbered and published
+/// (`ChainControl::set_contexts`), with what numbering them read: the EL
+/// with the guarded level, the fetch's variant, both halves' fetch epochs
+/// and [`Machine::recent_serial`], and the ITLB set masks their salts
+/// came from. While all of these and the published contexts hold, the
+/// recent contexts give the same numbers ([`Machine::fetch_found`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FetchContexts {
+    el: u8,
+    variant: VariantId,
+    epochs: [FetchEpoch; 2],
+    serial: u64,
+    contexts: [u64; 2],
+    masks: [u32; 2],
+}
+
 /// [`Machine::variant_memo`]: variants with their numbers in the registry
 /// at `registry`, the oldest at `next`.
 /// What a fetch's variant derives from besides the memory checks and the
@@ -988,6 +1004,12 @@ pub struct Machine<H: Host, D: Devices> {
     context_frames: Vec<(mmu::Controls, u64)>,
     /// Each half's recent contexts, most recent first.
     recent: [[Option<Recent>; RECENT]; 2],
+    /// Moves at every change of [`Self::recent`]: a [`FetchContexts`] it
+    /// names still is what the recent contexts would answer.
+    recent_serial: u64,
+    /// The contexts the last full fetch published, and what they were
+    /// numbered from ([`Machine::fetch_found`]).
+    fetch_contexts: Option<FetchContexts>,
     /// The variants this PE numbered last: a fetch and each page it takes
     /// number their variant ([`Machine::known_variant`],
     /// [`Machine::variant_id`]), which [`Self::variants`] finds only by
@@ -1566,6 +1588,8 @@ impl<H: Host, D: Devices> Machine<H, D> {
             ],
             context_frames: Vec::new(),
             recent: [[None; RECENT]; 2],
+            recent_serial: 0,
+            fetch_contexts: None,
             variant_memo: Default::default(),
             fetched_sizes: [0; 2],
             private_fetches: [false; 2],

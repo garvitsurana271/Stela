@@ -416,6 +416,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
         self.statistics.tlbi_keep.contexts += kept as u64;
         for half in 0..2 {
             self.recent[half] = [None; RECENT];
+            self.recent_serial += 1;
             self.clear_fetched_leaves(half);
         }
         // A span of one granule in each half, which holds no entry: both
